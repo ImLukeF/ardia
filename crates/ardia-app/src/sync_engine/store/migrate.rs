@@ -864,9 +864,9 @@ fn retire_legacy(fs: &dyn Durable, data_dir: &Path, generation: u64) -> io::Resu
         if root.is_none() {
             fs.create_dir(&aside)?;
             root = Some(flush_dir_barrier(fs, &store_root(data_dir))?);
-            for stale in fs.list(&aside)? {
-                if stale.ends_with(".tmp") {
-                    fs.remove(&aside.join(stale))?;
+            for stale in fs.list(&aside).unwrap_or_default() {
+                if super::durable::is_tmp_name(&stale) {
+                    let _ = fs.remove(&aside.join(stale));
                 }
             }
         }
