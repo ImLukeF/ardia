@@ -772,19 +772,55 @@ fn is_stub(bytes: &[u8]) -> bool {
     parse_legacy_doc(bytes) == LegacyDoc::Stub
 }
 
-fn keep_aside(fs: &dyn Durable, aside: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
-    let name = match fs.read(&aside.join(name))? {
-        None => name.to_owned(),
-        Some(earlier) if earlier == bytes => return Ok(()),
-        Some(_) => format!("{name}.{}", &super::codec::hash_hex(bytes)[..12]),
+type SourceHash<'a> = &'a dyn Fn() -> io::Result<Option<String>>;
+type CopyTo<'a> = &'a dyn Fn(&Path) -> io::Result<bool>;
+
+fn keep_aside(
+    fs: &dyn Durable,
+    aside: &Path,
+    name: &str,
+    source: SourceHash<'_>,
+    copy: CopyTo<'_>,
+) -> io::Result<()> {
+    let renamed = match fs.hash_regular(&aside.join(name))? {
+        None => None,
+        Some(earlier) => {
+            let Some(hash) = source()? else {
+                return Ok(());
+            };
+            if earlier == hash {
+                return Ok(());
+            }
+            let other = format!("{name}.{}", &hash[..12]);
+            if fs.hash_regular(&aside.join(&other))?.as_deref() == Some(hash.as_str()) {
+                return Ok(());
+            }
+            Some((other, hash))
+        }
     };
-    if fs.read(&aside.join(&name))?.as_deref() == Some(bytes) {
+    let target = renamed.as_ref().map_or(name, |(other, _)| other.as_str());
+    let temp = aside.join(super::durable::tmp_name(target));
+    let copied = copy(&temp).and_then(|copied| match (copied, &renamed) {
+        (false, None) => Ok(false),
+        (true, None) => Ok(true),
+        (true, Some((_, hash))) if fs.hash_regular(&temp)?.as_deref() == Some(hash.as_str()) => {
+            Ok(true)
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{target} changed while it was copied aside"),
+        )),
+    });
+    if let Ok(false) = copied {
         return Ok(());
     }
-    let temp = aside.join(super::durable::tmp_name(&name));
-    fs.write_tmp(&temp, bytes)?;
-    fs.fsync(&temp)?;
-    fs.rename(&temp, &aside.join(&name))
+    let placed = copied
+        .and_then(|_| fs.fsync(&temp))
+        .and_then(|()| fs.rename(&temp, &aside.join(target)));
+    if placed.is_err() {
+        let _ = fs.remove(&temp);
+    }
+    placed
 }
 
 fn stub_in_place(fs: &dyn Durable, data_dir: &Path, doc: &[u8]) -> io::Result<()> {
@@ -824,20 +860,30 @@ fn retire_legacy(fs: &dyn Durable, data_dir: &Path, generation: u64) -> io::Resu
         })
         .collect();
     let mut root = None;
-    let mut keep = |name: &str, bytes: &[u8]| -> io::Result<()> {
+    let mut keep = |name: &str, source: SourceHash<'_>, copy: CopyTo<'_>| -> io::Result<()> {
         if root.is_none() {
             fs.create_dir(&aside)?;
             root = Some(flush_dir_barrier(fs, &store_root(data_dir))?);
+            for stale in fs.list(&aside)? {
+                if stale.ends_with(".tmp") {
+                    fs.remove(&aside.join(stale))?;
+                }
+            }
         }
-        keep_aside(fs, &aside, name, bytes)
+        keep_aside(fs, &aside, name, source, copy)
     };
     if let Some(bytes) = doc.filter(|_| !stubbed) {
-        keep(LEGACY_DOC, &bytes)?;
+        keep(
+            LEGACY_DOC,
+            &|| Ok(Some(super::codec::hash_hex(&bytes))),
+            &|temp| fs.write_tmp(temp, &bytes).map(|()| true),
+        )?;
     }
     for name in &leftovers {
-        if let Some(bytes) = fs.read_regular(&data_dir.join(name))? {
-            keep(name, &bytes)?;
-        }
+        let source = data_dir.join(name);
+        keep(name, &|| fs.hash_regular(&source), &|temp| {
+            fs.copy_regular(&source, temp)
+        })?;
     }
     let mut kept = Barrier::Strong;
     if let Some(root) = root {
