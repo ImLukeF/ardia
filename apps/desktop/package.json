@@ -21,8 +21,8 @@
     "acceptance:self-test": "node --test --test-concurrency=1 scripts/acceptance/tests/*.test.mjs"
   },
   "dependencies": {
-    "@ardia/core": "workspace:*",
     "@ardia/ardiacore": "workspace:*",
+    "@ardia/core": "workspace:*",
     "@ardia/import": "workspace:*",
     "@ardia/shaders": "workspace:*",
     "@ardia/shell": "workspace:*",
@@ -38,6 +38,6 @@
     "@vitejs/plugin-react": "^5.0.4",
     "rollup-plugin-visualizer": "^6.0.4",
     "typescript": "~5.9.2",
-    "vite": "^7.1.9"
+    "vite": "^7.3.8"
   }
 }
